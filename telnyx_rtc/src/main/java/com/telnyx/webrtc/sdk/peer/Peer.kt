@@ -1342,15 +1342,15 @@ internal class Peer(
     /**
      * Sets a callback to be invoked when ICE negotiation is complete
      */
-    fun setOnNegotiationComplete(callback: () -> Unit) {
+    fun setOnNegotiationComplete(initialAnswer: Boolean = false, callback: () -> Unit) {
         onNegotiationComplete = callback
-        startNegotiationTimer()
+        startNegotiationTimer(initialAnswer)
     }
 
     /**
      * Starts the negotiation timer that checks for ICE candidate timeout
      */
-    private fun startNegotiationTimer() {
+    private fun startNegotiationTimer(initialAnswer: Boolean) {
         negotiationTimer?.cancel()
         negotiationTimer?.purge()
 
@@ -1366,17 +1366,18 @@ internal class Peer(
                 // without one the answer gives it nothing to send to. The 300 ms quiet window
                 // alone let the answer go out before a slow STUN reply.
                 val localSdp = getLocalDescription()?.description.orEmpty()
-                val hasServerCandidate = audioHasServerCandidate(localSdp)
+                val routes = AnswerAudioRoutes(localSdp)
                 val waitedMax = currentTime - negotiationStartTime >= NEGOTIATION_MAX_WAIT
 
                 Logger.d(
                     tag = "NegotiationTimer",
                     message = "Time since last candidate: ${timeSinceLastCandidate}ms, " +
-                        "audio server candidate: $hasServerCandidate"
+                        "audio server candidate: ${routes.hasServerCandidate}"
                 )
 
-                if (timeSinceLastCandidate >= NEGOTIATION_TIMEOUT && (hasServerCandidate || waitedMax)) {
-                    if (!hasServerCandidate) {
+                val quiet = timeSinceLastCandidate >= NEGOTIATION_TIMEOUT
+                if (routes.ready(initialAnswer, quiet, waitedMax)) {
+                    if (!routes.hasServerCandidate) {
                         Logger.w(
                             tag = "NegotiationTimer",
                             message = "No srflx or relay candidate after ${NEGOTIATION_MAX_WAIT}ms"
@@ -1384,7 +1385,7 @@ internal class Peer(
                     }
                     Logger.d(
                         tag = "NegotiationTimer",
-                        message = "Negotiation timeout reached - Invoking onNegotiationComplete"
+                        message = "Audio negotiation ready - Invoking onNegotiationComplete"
                     )
                     stopNegotiationTimer()
                     onNegotiationComplete?.invoke()
@@ -1392,18 +1393,6 @@ internal class Peer(
             },
             NEGOTIATION_TIMEOUT, NEGOTIATION_TIMEOUT
         )
-    }
-
-    /**
-     * Waveline patch: whether the audio m-line of [sdp] carries a srflx or relay candidate.
-     * Telnyx's offers carry an audio and a video m-line, and under BUNDLE MAXCOMPAT each
-     * gathers its own candidates. A srflx on the video line alone passed a whole-SDP check
-     * while the audio line had only host addresses, and a reattached call got no audio
-     * (Pixel 7 Pro, 2026-11-09). An SDP without an audio line is checked as a whole.
-     */
-    private fun audioHasServerCandidate(sdp: String): Boolean {
-        val audio = sdp.split("\nm=").firstOrNull { it.startsWith("audio ") } ?: sdp
-        return audio.contains(" typ srflx") || audio.contains(" typ relay")
     }
 
     /**

@@ -650,7 +650,7 @@ class TelnyxClient private constructor(
                         )
 
                         // Now set the callback for when ICE negotiation stabilizes (timer expires)
-                        peerConnection?.setOnNegotiationComplete { // This also starts the negotiation timer
+                        peerConnection?.setOnNegotiationComplete(initialAnswer = true) {
                             Logger.d(
                                 tag = "AcceptCall",
                                 message = "ICE negotiation complete. Proceeding to send answer."
