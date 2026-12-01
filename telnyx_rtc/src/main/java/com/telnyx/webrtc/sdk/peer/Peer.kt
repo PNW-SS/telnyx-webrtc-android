@@ -305,10 +305,8 @@ internal class Peer(
         }
     }
 
-    private var lastCandidateTime = System.currentTimeMillis()
-    private var negotiationStartTime = 0L
-    private var negotiationTimer: Timer? = null
-    private var onNegotiationComplete: (() -> Unit)? = null
+    @Volatile private var lastCandidateTime = System.currentTimeMillis()
+    private val negotiationChecks = NegotiationChecks()
 
     // Deferred to signal when the first ICE candidate (local or remote) is processed
     internal val firstCandidateDeferred = CompletableDeferred<Unit>()
@@ -739,6 +737,9 @@ internal class Peer(
                         )
                     }
                     peerConnectionObserver?.onIceCandidate(candidate)
+                    if (it.sdp.contains(" typ srflx") || it.sdp.contains(" typ relay")) {
+                        negotiationChecks.serverCandidateAdded()
+                    }
                 }
             }
         }
@@ -1318,6 +1319,7 @@ internal class Peer(
             // from calling getStats() on a freed native PeerConnection (SIGSEGV).
             // See: https://github.com/team-telnyx/telnyx-webrtc-android/issues/787
             isDisposed.set(true)
+            negotiationChecks.close()
             // Tear down the recovery monitor first so no in-flight timer
             // can reach into a disposed peer.
             recoveryTickTimer?.cancel()
@@ -1343,66 +1345,21 @@ internal class Peer(
      * Sets a callback to be invoked when ICE negotiation is complete
      */
     fun setOnNegotiationComplete(initialAnswer: Boolean = false, callback: () -> Unit) {
-        onNegotiationComplete = callback
-        startNegotiationTimer(initialAnswer)
-    }
-
-    /**
-     * Starts the negotiation timer that checks for ICE candidate timeout
-     */
-    private fun startNegotiationTimer(initialAnswer: Boolean) {
-        negotiationTimer?.cancel()
-        negotiationTimer?.purge()
-
-        negotiationStartTime = System.currentTimeMillis()
-        negotiationTimer = Timer()
-        negotiationTimer?.schedule(
-            timerTask {
-                val currentTime = System.currentTimeMillis()
-                val timeSinceLastCandidate = currentTime - lastCandidateTime
-                // Waveline patch: the SDP's audio line must also carry a srflx or relay
-                // candidate, as the invite's timer requires, unless NEGOTIATION_MAX_WAIT has
-                // passed. Telnyx's gateway drops host addresses (RFC 1918, 100.64.0.0/10), so
-                // without one the answer gives it nothing to send to. The 300 ms quiet window
-                // alone let the answer go out before a slow STUN reply.
-                val localSdp = getLocalDescription()?.description.orEmpty()
-                val routes = AnswerAudioRoutes(localSdp)
-                val waitedMax = currentTime - negotiationStartTime >= NEGOTIATION_MAX_WAIT
-
-                Logger.d(
-                    tag = "NegotiationTimer",
-                    message = "Time since last candidate: ${timeSinceLastCandidate}ms, " +
-                        "audio server candidate: ${routes.hasServerCandidate}"
-                )
-
-                val quiet = timeSinceLastCandidate >= NEGOTIATION_TIMEOUT
-                if (routes.ready(initialAnswer, quiet, waitedMax)) {
-                    if (!routes.hasServerCandidate) {
-                        Logger.w(
-                            tag = "NegotiationTimer",
-                            message = "No srflx or relay candidate after ${NEGOTIATION_MAX_WAIT}ms"
-                        )
-                    }
-                    Logger.d(
-                        tag = "NegotiationTimer",
-                        message = "Audio negotiation ready - Invoking onNegotiationComplete"
-                    )
-                    stopNegotiationTimer()
-                    onNegotiationComplete?.invoke()
+        val startTime = System.currentTimeMillis()
+        negotiationChecks.start(NEGOTIATION_TIMEOUT, initialAnswer, ready = { periodic ->
+            val now = System.currentTimeMillis()
+            val quiet = periodic && now - lastCandidateTime >= NEGOTIATION_TIMEOUT
+            val waitedMax = now - startTime >= NEGOTIATION_MAX_WAIT
+            val routes = AnswerAudioRoutes(getLocalDescription()?.description.orEmpty())
+            val ready = routes.ready(initialAnswer, quiet, waitedMax)
+            if (ready) {
+                if (!routes.hasServerCandidate) {
+                    Logger.w(tag = "NegotiationTimer", message = "No audio server candidate after ${NEGOTIATION_MAX_WAIT}ms")
                 }
-            },
-            NEGOTIATION_TIMEOUT, NEGOTIATION_TIMEOUT
-        )
-    }
-
-    /**
-     * Stops and cleans up the negotiation timer
-     */
-    private fun stopNegotiationTimer() {
-        negotiationTimer?.cancel()
-        negotiationTimer?.purge()
-        negotiationTimer = null
-        Logger.d(tag = "NegotiationTimer", message = "Negotiation timer stopped.")
+                Logger.d(tag = "NegotiationTimer", message = "Audio negotiation ready on " + if (periodic) "timer" else "candidate check")
+            }
+            ready
+        }, complete = callback)
     }
 
     /** Starts a monitor-owned ICE restart for one recovery generation. */
@@ -2192,7 +2149,7 @@ internal class Peer(
     fun release() {
         Logger.d(message = "Releasing Peer resources...")
         cancelFirstCandidateAwaiter()
-        stopNegotiationTimer()
+        negotiationChecks.close()
         stopEndOfCandidatesTimer()
         // Clear queued candidates and reset flags
         candidateLock.lock()
