@@ -1205,7 +1205,7 @@ internal class Peer(
                     client.onRemoteSessionErrorReceived(p0)
                 }
             },
-            sessionDescription
+            OpusSettings.apply(sessionDescription)
         )
     }
 
@@ -1918,7 +1918,7 @@ internal class Peer(
         remoteSdp: String,
         recoveryGeneration: Long?,
     ) {
-        val remoteSessionDescription = SessionDescription(SessionDescription.Type.ANSWER, remoteSdp)
+        val remoteSessionDescription = OpusSettings.apply(SessionDescription(SessionDescription.Type.ANSWER, remoteSdp))
         connection.setRemoteDescription(object : SdpObserver {
             override fun onSetSuccess() {
                 if (shouldIgnoreStaleRecoveryCallback(
